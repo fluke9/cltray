@@ -17,9 +17,10 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
 
       - name: Build
+        shell: cmd
         run: |
           rc /nologo /fo resource.res resource.rc
-          cl /O2 /W4 /DUNICODE /D_UNICODE main.c parson.c /link /SUBSYSTEM:WINDOWS shell32.lib user32.lib gdi32.lib advapi32.lib winhttp.lib resource.res /OUT:cltray.exe
+          cl /O2 /Os /W4 /GS- /DUNICODE /D_UNICODE main.c parson.c /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF shell32.lib user32.lib gdi32.lib advapi32.lib winhttp.lib resource.res /OUT:cltray.exe
 
       - name: Create Release
         uses: softprops/action-gh-release@v2

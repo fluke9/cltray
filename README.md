@@ -4,15 +4,20 @@ A lightweight Windows system tray app that shows your Claude Code usage at a gla
 
 ![Screenshot](.github/assets/screenshot.png)
 
+<sup>Screenshot rendered from sample data.</sup>
+
 ## What it does
 
 CLTray sits in your system tray and displays your current Claude Code API usage as a compact bar chart popup:
 
-- **Session** — 5-hour rolling usage
-- **All models** — 7-day usage across all models
-- **Sonnet** — 7-day Sonnet-specific usage (optional)
+- **Session** — 5-hour rolling usage, counting down to the reset
+- **All models** — weekly usage across all models
+- **Per-model limits** — one bar per model the API reports a separate limit for, labelled with the model's own name (optional)
+- **Credits** — extra-usage spend against your cap, when configured
 
-Each bar shows the utilization percentage and when it resets. The popup appears on hover or click (configurable), and refreshes automatically every 60 seconds. Click the popup to force a refresh.
+Bars are built from whatever limits your account actually reports, so new models appear on their own without needing an update. Each bar shows the utilization percentage and when it resets; the percentage turns amber or red as a limit approaches or exceeds its cap.
+
+The popup appears on hover or click (configurable), and refreshes automatically every 60 seconds. Click the popup to force a refresh.
 
 ## Features
 
@@ -21,7 +26,7 @@ Each bar shows the utilization percentage and when it resets. The popup appears 
 - Configurable via right-click menu:
   - Show on hover
   - Rounded corners (default on Windows 11+)
-  - Show/hide Sonnet bar
+  - Show per-model limits
 - Single executable, no installer needed
 
 ## Building

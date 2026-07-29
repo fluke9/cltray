@@ -6,6 +6,8 @@
 #include <dwmapi.h>
 #include <winhttp.h>
 #include <stdio.h>
+#include <stdlib.h>   /* malloc/free/_strdup — without this the x64 heap pointer
+                         returned by malloc() is truncated to int */
 #include <string.h>
 #include <time.h>
 #include <math.h>
@@ -78,35 +80,53 @@ static void AllowDarkForWindow(HWND hWnd) {
 #define ID_EXIT          2000
 #define ID_HOVER         2001
 #define ID_ROUNDED       2002
-#define ID_SONNET        2003
+#define ID_SCOPED        2003
 #define IDT_UPDATE       1
 #define IDT_SPINNER      2
 #define WM_FETCHDONE     (WM_USER + 2)
 
-#define MAX_BARS         3
+#define MAX_BARS         8
 #define POPUP_W          340
-#define POPUP_H_2        158
-#define POPUP_H_3        204
+/* height = top area + N rows + bottom padding (yields the old 158/204 for 2/3 bars) */
+#define POPUP_TOP        50
+#define POPUP_ROW_H      46
+#define POPUP_BOT        16
+
+typedef struct {
+    wchar_t  label[48];      /* "Session", "All models", or a model display name */
+    wchar_t  sublabel[20];   /* "(weekly)" etc., drawn under the label */
+    wchar_t  detail[64];     /* reset time, drawn under the bar */
+    wchar_t  extra[48];      /* money figures, right-aligned on the detail line */
+    int      pct;
+    COLORREF color;
+    COLORREF pctColor;       /* derived from the limit's severity */
+    BOOL     active;         /* is_active — currently the binding limit */
+    BOOL     scoped;         /* per-model limit, hidden by the menu toggle */
+} Bar;
 
 static HINSTANCE g_hInst;
 static HWND      g_hWndPopup;
 static NOTIFYICONDATA g_nid;
 static BOOL      g_showOnHover;
 static BOOL      g_roundedCorners;
-static BOOL      g_showSonnet;
+static BOOL      g_showScoped;
 static BOOL      g_menuOpen;
 static BOOL      g_fetching;
 static int       g_spinnerFrame;
-static int       g_barCount = 2;
-static int       g_values[MAX_BARS];
-static const wchar_t *g_labels[MAX_BARS] = {
-    L"Session", L"All models", L"Sonnet"
-};
-static COLORREF g_colors[MAX_BARS] = {
-    RGB(66,133,244), RGB(244,180,0), RGB(171,71,188)
-};
-static wchar_t g_details[MAX_BARS][64];
-static wchar_t g_statusMsg[128];
+/* everything the API reported, then the subset we actually draw */
+static Bar       g_allBars[MAX_BARS];
+static int       g_allCount;
+static Bar       g_bars[MAX_BARS];
+static int       g_barCount;
+static wchar_t   g_statusMsg[128];
+
+static void RebuildVisibleBars(void) {
+    g_barCount = 0;
+    for (int i = 0; i < g_allCount; i++) {
+        if (g_allBars[i].scoped && !g_showScoped) continue;
+        g_bars[g_barCount++] = g_allBars[i];
+    }
+}
 
 /* ---- file reading helper ---- */
 static char *ReadFileToStringA(const wchar_t *path) {
@@ -376,9 +396,112 @@ cleanup:
     return result;
 }
 
+/* ---- UTF-8 → wide, always terminated. MultiByteToWideChar leaves the buffer
+       undefined when the source doesn't fit, so oversized names truncate here
+       rather than feeding unterminated text to DrawText. ---- */
+static void Utf8ToW(const char *s, wchar_t *out, int cap) {
+    if (cap <= 0) return;
+    out[0] = L'\0';
+    if (!s || !*s) return;
+
+    if (MultiByteToWideChar(CP_UTF8, 0, s, -1, out, cap) > 0) return;
+
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, cap - 1, out, cap - 1);
+    if (n < 0) n = 0;
+    /* the byte-wise cut can split a multi-byte character — drop the stub it leaves */
+    while (n > 0 && out[n - 1] == 0xFFFD) n--;
+    out[n] = L'\0';
+}
+
+/* ---- JSON helpers (the API uses null liberally, so presence must be checked) ---- */
+static BOOL JsonNum(JSON_Object *o, const char *key, double *out) {
+    JSON_Value *v = o ? json_object_get_value(o, key) : NULL;
+    if (!v || json_value_get_type(v) != JSONNumber) return FALSE;
+    *out = json_value_get_number(v);
+    return TRUE;
+}
+
+static const wchar_t *CurrencySymbol(const char *code) {
+    if (!code) return NULL;
+    if (!strcmp(code, "USD")) return L"$";
+    if (!strcmp(code, "EUR")) return L"\x20AC";
+    if (!strcmp(code, "GBP")) return L"\x00A3";
+    if (!strcmp(code, "JPY")) return L"\x00A5";
+    return NULL;
+}
+
+static void FormatAmount(double value, const char *currency, int decimals,
+                         wchar_t *out, int cap) {
+    if (decimals < 0) decimals = 2;
+    if (decimals > 6) decimals = 6;
+    const wchar_t *sym = CurrencySymbol(currency);
+    if (sym) {
+        _snwprintf(out, cap, L"%s%.*f", sym, decimals, value);
+    } else if (currency && *currency) {
+        wchar_t cw[8];
+        Utf8ToW(currency, cw, 8);
+        _snwprintf(out, cap, L"%.*f %s", decimals, value, cw);
+    } else {
+        _snwprintf(out, cap, L"%.*f", decimals, value);
+    }
+    out[cap - 1] = L'\0';
+}
+
+/* money arrives either as {amount_minor, currency, exponent} or a plain major-unit number */
+static BOOL FormatMoney(JSON_Value *v, const char *fallbackCur, int fallbackDec,
+                        wchar_t *out, int cap) {
+    out[0] = L'\0';
+    if (!v) return FALSE;
+
+    if (json_value_get_type(v) == JSONNumber) {
+        FormatAmount(json_value_get_number(v), fallbackCur, fallbackDec, out, cap);
+        return TRUE;
+    }
+    if (json_value_get_type(v) != JSONObject) return FALSE;
+
+    JSON_Object *o = json_value_get_object(v);
+    double minor, expo;
+    if (!JsonNum(o, "amount_minor", &minor)) return FALSE;
+    int exp = JsonNum(o, "exponent", &expo) ? (int)expo : 2;
+    const char *cur = json_object_get_string(o, "currency");
+
+    double val = minor;
+    for (int i = 0; i < exp; i++) val /= 10.0;
+    FormatAmount(val, cur ? cur : fallbackCur, exp, out, cap);
+    return TRUE;
+}
+
+static BOOL FormatMoneyField(JSON_Object *o, const char *key, const char *fallbackCur,
+                             int fallbackDec, wchar_t *out, int cap) {
+    return FormatMoney(o ? json_object_get_value(o, key) : NULL,
+                       fallbackCur, fallbackDec, out, cap);
+}
+
+/* ---- severity → percentage text colour ---- */
+static COLORREF SeverityColor(const char *sev) {
+    if (sev) {
+        if (!strcmp(sev, "warning"))  return RGB(255, 183, 77);
+        if (!strcmp(sev, "critical") || !strcmp(sev, "exceeded") ||
+            !strcmp(sev, "blocked"))  return RGB(239, 83, 80);
+    }
+    return RGB(220, 220, 220);
+}
+
+/* ---- "weekly_scoped" → "Weekly scoped" (fallback for kinds we don't know yet) ---- */
+static void PrettyKind(const char *kind, wchar_t *out, int cap) {
+    char tmp[64];
+    lstrcpynA(tmp, (kind && *kind) ? kind : "Limit", sizeof(tmp));
+    for (char *p = tmp; *p; p++)
+        if (*p == '_') *p = ' ';
+    if (tmp[0] >= 'a' && tmp[0] <= 'z') tmp[0] = (char)(tmp[0] - 32);
+    Utf8ToW(tmp, out, cap);
+}
+
 /* ---- parse ISO 8601 timestamp → detail text ---- */
-/* showAbsolute: FALSE → "Resets in X hr Y min", TRUE → "Resets Friday 16:00" */
-static void FormatResetTime(const char *iso, wchar_t *out, int outSize, BOOL showAbsolute) {
+#define RESET_RELATIVE 0   /* "Resets in 3 hr 47 min"          — session windows */
+#define RESET_ABSOLUTE 1   /* "Resets Saturday 14:00 (3d, 11h)" — weekly windows */
+#define RESET_COMPACT  2   /* "Resets Aug 1"  — rows that share the line with money */
+static void FormatResetTime(const char *iso, wchar_t *out, int outSize, int mode) {
     (void)outSize;
     if (!iso || !*iso) { wsprintfW(out, L"Starts when a message is sent"); return; }
 
@@ -413,17 +536,39 @@ static void FormatResetTime(const char *iso, wchar_t *out, int outSize, BOOL sho
         return;
     }
 
-    if (showAbsolute) {
-        /* convert UTC → local time for display */
-        FILETIME localFT;
+    /* a countdown only reads well under a day — anything further out gets a date */
+    if (mode == RESET_RELATIVE &&
+        (resetUI.QuadPart - nowUI.QuadPart) >= 86400ULL * 10000000ULL)
+        mode = RESET_ABSOLUTE;
+
+    if (mode != RESET_RELATIVE) {
+        /* convert UTC → local time for display, rounded to the nearest minute:
+           the API reports weekly resets as e.g. 11:59:59, which is really 12:00 */
+        FILETIME roundedFT, localFT;
         SYSTEMTIME localST;
-        FileTimeToLocalFileTime(&resetFT, &localFT);
+        ULARGE_INTEGER roundedUI;
+        roundedUI.QuadPart = resetUI.QuadPart + 30ULL * 10000000ULL;
+        roundedFT.dwLowDateTime  = roundedUI.LowPart;
+        roundedFT.dwHighDateTime = roundedUI.HighPart;
+        FileTimeToLocalFileTime(&roundedFT, &localFT);
         FileTimeToSystemTime(&localFT, &localST);
 
         static const wchar_t *dayNames[] = {
             L"Sunday", L"Monday", L"Tuesday", L"Wednesday",
             L"Thursday", L"Friday", L"Saturday"
         };
+        static const wchar_t *monNames[] = {
+            L"", L"Jan", L"Feb", L"Mar", L"Apr", L"May", L"Jun",
+            L"Jul", L"Aug", L"Sep", L"Oct", L"Nov", L"Dec"
+        };
+
+        if (mode == RESET_COMPACT) {
+            WORD m = localST.wMonth;
+            if (m < 1 || m > 12) m = 1;
+            wsprintfW(out, L"Resets %s %d", monNames[m], localST.wDay);
+            return;
+        }
+
         ULONGLONG diffSec = (resetUI.QuadPart - nowUI.QuadPart) / 10000000ULL;
         int days = (int)(diffSec / 86400);
         int hrs  = (int)((diffSec % 86400) / 3600);
@@ -446,6 +591,231 @@ static void FormatResetTime(const char *iso, wchar_t *out, int outSize, BOOL sho
         else
             wsprintfW(out, L"Resets in %d min", mins);
     }
+}
+
+/* ---- colour per limit kind; scoped model bars cycle through a palette ---- */
+static COLORREF KindColor(const char *kind, int scopedIndex) {
+    static const COLORREF scopedPalette[] = {
+        RGB(171, 71, 188), RGB(38, 198, 218), RGB(156, 204, 101), RGB(255, 138, 101)
+    };
+    if (kind) {
+        if (!strcmp(kind, "session"))    return RGB(66, 133, 244);
+        if (!strcmp(kind, "weekly_all")) return RGB(244, 180, 0);
+    }
+    return scopedPalette[scopedIndex % (int)(sizeof(scopedPalette) / sizeof(scopedPalette[0]))];
+}
+
+static Bar *AddBar(void) {
+    if (g_allCount >= MAX_BARS) return NULL;
+    Bar *b = &g_allBars[g_allCount++];
+    ZeroMemory(b, sizeof(*b));
+    b->pctColor = RGB(220, 220, 220);
+    b->color    = RGB(158, 158, 158);
+    return b;
+}
+
+/* ---- limits[]: the generic replacement for five_hour / seven_day / seven_day_sonnet ---- */
+static BOOL ParseLimitsArray(JSON_Object *usage) {
+    JSON_Array *limits = json_object_get_array(usage, "limits");
+    if (!limits) return FALSE;
+
+    size_t n = json_array_get_count(limits);
+    int scopedIndex = 0;
+
+    for (size_t i = 0; i < n; i++) {
+        JSON_Object *L = json_array_get_object(limits, i);
+        if (!L) continue;
+
+        const char *kind  = json_object_get_string(L, "kind");
+        const char *group = json_object_get_string(L, "group");
+        const char *sev   = json_object_get_string(L, "severity");
+        const char *reset = json_object_get_string(L, "resets_at");
+
+        Bar *b = AddBar();
+        if (!b) break;
+
+        double pct = 0;
+        JsonNum(L, "percent", &pct);
+        b->pct = (int)(pct + 0.5);
+        if (b->pct < 0)   b->pct = 0;
+        if (b->pct > 100) b->pct = 100;
+
+        b->active   = json_object_get_boolean(L, "is_active") == 1;
+        b->pctColor = SeverityColor(sev);
+
+        /* the session window counts down; every longer window shows a wall-clock time */
+        BOOL isSession = (group && !strcmp(group, "session")) ||
+                         (kind  && !strcmp(kind,  "session"));
+        b->scoped = kind && !strcmp(kind, "weekly_scoped");
+
+        if (kind && !strcmp(kind, "session")) {
+            lstrcpyW(b->label, L"Session");
+        } else if (kind && !strcmp(kind, "weekly_all")) {
+            lstrcpyW(b->label, L"All models");
+        } else {
+            /* scoped limits name their target: scope.model.display_name, else surface */
+            const char *name = json_object_dotget_string(L, "scope.model.display_name");
+            if (!name) name = json_object_dotget_string(L, "scope.surface.display_name");
+            if (!name) name = json_object_dotget_string(L, "scope.surface");
+            if (name && *name) {
+                /* the popup is already Claude-specific — drop the redundant prefix
+                   so "Claude Opus 4.5" fits the label column as "Opus 4.5" */
+                if (!strncmp(name, "Claude ", 7) && name[7]) name += 7;
+                Utf8ToW(name, b->label, 48);
+            } else {
+                PrettyKind(kind, b->label, 48);
+            }
+        }
+
+        /* subtitle straight from the group, so future groups label themselves */
+        if (group && *group && !isSession) {
+            wchar_t gw[16];
+            Utf8ToW(group, gw, 16);
+            _snwprintf(b->sublabel, 20, L"(%s)", gw);
+            b->sublabel[19] = L'\0';
+        }
+
+        b->color = KindColor(kind, b->scoped ? scopedIndex++ : 0);
+
+        FormatResetTime(reset, b->detail, 64,
+                        isSession ? RESET_RELATIVE : RESET_ABSOLUTE);
+
+        /* dollar-denominated plans report spend alongside the percentage; only the
+           amount used is shown, since the bar already conveys the fraction */
+        JSON_Object *legacy = NULL;
+        if (kind && !strcmp(kind, "session"))    legacy = json_object_get_object(usage, "five_hour");
+        if (kind && !strcmp(kind, "weekly_all")) legacy = json_object_get_object(usage, "seven_day");
+        if (legacy) {
+            double used;
+            if (JsonNum(legacy, "used_dollars", &used))
+                FormatAmount(used, "USD", 2, b->extra, 48);
+        }
+
+        DbgLog("Limit %d: kind=%s group=%s pct=%d sev=%s active=%d reset=%s",
+               (int)i, kind ? kind : "(null)", group ? group : "(null)",
+               b->pct, sev ? sev : "(null)", (int)b->active,
+               reset ? reset : "(null)");
+    }
+
+    return g_allCount > 0;
+}
+
+/* ---- pre-limits[] shape, kept so older accounts/responses still render ---- */
+static void ParseLegacyBuckets(JSON_Object *usage) {
+    static const struct { const char *key; const wchar_t *label;
+                          const wchar_t *sub; BOOL weekly; BOOL scoped; } legacy[] = {
+        { "five_hour",        L"Session",    L"",         FALSE, FALSE },
+        { "seven_day",        L"All models", L"(weekly)", TRUE,  FALSE },
+        { "seven_day_sonnet", L"Sonnet",     L"(weekly)", TRUE,  TRUE  },
+    };
+
+    for (int i = 0; i < 3; i++) {
+        JSON_Object *o = json_object_get_object(usage, legacy[i].key);
+        if (!o) continue;
+
+        Bar *b = AddBar();
+        if (!b) break;
+
+        double util = 0;
+        JsonNum(o, "utilization", &util);
+        b->pct = (int)(util + 0.5);
+        if (b->pct < 0)   b->pct = 0;
+        if (b->pct > 100) b->pct = 100;
+
+        lstrcpyW(b->label, legacy[i].label);
+        lstrcpyW(b->sublabel, legacy[i].sub);
+        b->scoped = legacy[i].scoped;
+        b->color  = KindColor(i == 0 ? "session" : i == 1 ? "weekly_all" : "weekly_scoped", 0);
+        FormatResetTime(json_object_get_string(o, "resets_at"), b->detail, 64,
+                        legacy[i].weekly ? RESET_ABSOLUTE : RESET_RELATIVE);
+
+        DbgLog("Legacy bar %d (%s): pct=%d", i, legacy[i].key, b->pct);
+    }
+}
+
+/* ---- usage credits (spend / extra_usage) ---- */
+static void ParseSpend(JSON_Object *usage) {
+    JSON_Object *spend = json_object_get_object(usage, "spend");
+    JSON_Object *extra = json_object_get_object(usage, "extra_usage");
+
+    BOOL spendOn = spend && json_object_get_boolean(spend, "enabled") == 1;
+    BOOL extraOn = extra && json_object_get_boolean(extra, "is_enabled") == 1;
+    BOOL enabled = spendOn || extraOn;
+
+    const char *cur = json_object_dotget_string(usage, "spend.used.currency");
+    if (!cur && extra) cur = json_object_get_string(extra, "currency");
+    double decs;
+    int dec = (extra && JsonNum(extra, "decimal_places", &decs)) ? (int)decs : 2;
+
+    /* spend limit, falling back to the cap and then to the legacy monthly limit */
+    wchar_t lim[24];
+    BOOL hasLim = FormatMoneyField(spend, "limit", cur, dec, lim, 24);
+    if (!hasLim && spend)
+        hasLim = FormatMoney(json_object_dotget_value(spend, "cap.money"), cur, dec, lim, 24);
+    if (!hasLim)
+        hasLim = FormatMoneyField(extra, "monthly_limit", cur, dec, lim, 24);
+
+    /* a configured cap is worth showing even while credits are switched off */
+    if (!enabled && !hasLim) {
+        DbgLog("Credits: disabled and no cap configured — row hidden");
+        return;
+    }
+
+    Bar *b = AddBar();
+    if (!b) return;
+
+    double pct = 0;
+    if (!(spend && JsonNum(spend, "percent", &pct)))
+        JsonNum(extra, "utilization", &pct);
+    b->pct = (int)(pct + 0.5);
+    if (b->pct < 0)   b->pct = 0;
+    if (b->pct > 100) b->pct = 100;
+
+    lstrcpyW(b->label, L"Credits");
+    lstrcpyW(b->sublabel, enabled ? L"(extra usage)" : L"(off)");
+    b->color    = enabled ? RGB(102, 187, 106) : RGB(120, 130, 120);
+    b->pctColor = enabled
+        ? SeverityColor(spend ? json_object_get_string(spend, "severity") : NULL)
+        : RGB(150, 150, 150);
+
+    wchar_t used[24];
+    BOOL hasUsed = FormatMoneyField(spend, "used", cur, dec, used, 24);
+    if (!hasUsed) hasUsed = FormatMoneyField(extra, "used_credits", cur, dec, used, 24);
+
+    if (hasUsed && hasLim) _snwprintf(b->extra, 48, L"%s / %s", used, lim);
+    else if (hasUsed)      _snwprintf(b->extra, 48, L"%s spent", used);
+    else if (hasLim)       _snwprintf(b->extra, 48, L"cap %s", lim);
+    b->extra[47] = L'\0';
+
+    /* this row shares its line with the money figures, so keep the left side short:
+       why it's off, else a bare reset date, else the remaining balance */
+    if (!enabled) {
+        const char *why = spend ? json_object_get_string(spend, "disabled_reason") : NULL;
+        if (why && *why) PrettyKind(why, b->detail, 64);
+        else lstrcpyW(b->detail, L"Not enabled");
+    } else {
+        const char *reset = json_object_dotget_string(usage, "extra_usage.monthly.resets_at");
+        if (!reset) reset = json_object_dotget_string(usage, "extra_usage.weekly.resets_at");
+        if (!reset) reset = json_object_dotget_string(usage, "extra_usage.daily.resets_at");
+        if (reset) {
+            FormatResetTime(reset, b->detail, 64, RESET_COMPACT);
+        } else {
+            wchar_t bal[24];
+            if (FormatMoneyField(spend, "balance", cur, dec, bal, 24))
+                _snwprintf(b->detail, 64, L"Bal. %s", bal);
+            b->detail[63] = L'\0';
+        }
+    }
+
+    DbgLog("Credits: enabled=%d pct=%d detail=%ls extra=%ls",
+           (int)enabled, b->pct, b->detail, b->extra);
+}
+
+static void ParseUsage(JSON_Object *usage) {
+    g_allCount = 0;
+    if (!ParseLimitsArray(usage))
+        ParseLegacyBuckets(usage);
+    ParseSpend(usage);
 }
 
 /* ---- fetch real usage data from Claude.ai ---- */
@@ -516,26 +886,9 @@ static void FetchUsageData(void) {
 
     JSON_Object *usage = json_object(usageRoot);
 
-    static const char *keys[] = {
-        "five_hour", "seven_day", "seven_day_sonnet"
-    };
-
-    for (int i = 0; i < g_barCount; i++) {
-        char dotUtil[64], dotReset[64];
-        snprintf(dotUtil,  sizeof(dotUtil),  "%s.utilization", keys[i]);
-        snprintf(dotReset, sizeof(dotReset), "%s.resets_at",   keys[i]);
-
-        double util = json_object_dotget_number(usage, dotUtil);
-        int pct = (int)(util + 0.5);
-        if (pct < 0)   pct = 0;
-        if (pct > 100) pct = 100;
-        g_values[i] = pct;
-
-        const char *resetStr = json_object_dotget_string(usage, dotReset);
-        DbgLog("Bar %d (%s): util=%.4f pct=%d reset=%s",
-               i, keys[i], util, pct, resetStr ? resetStr : "(null)");
-        FormatResetTime(resetStr, g_details[i], 64, /* showAbsolute */ i == 1);
-    }
+    /* only g_allBars is touched here — the visible copy PaintBars reads is rebuilt
+       on the UI thread in WM_FETCHDONE, so the two threads never share a buffer */
+    ParseUsage(usage);
 
     json_value_free(usageRoot);
     DbgLog("=== FetchUsageData done ===");
@@ -581,21 +934,36 @@ static void LoadSettings(void) {
         g_roundedCorners = (ovi.dwBuildNumber >= 22000);
     }
 
+    /* "ShowSonnet" is the legacy value name — the setting now covers every
+       per-model limit the API reports, not just Sonnet */
     size = sizeof(val);
     if (RegGetValue(HKEY_CURRENT_USER, REG_KEY, L"ShowSonnet",
                     RRF_RT_REG_DWORD, NULL, &val, &size) == ERROR_SUCCESS)
-        g_showSonnet = (BOOL)val;
+        g_showScoped = (BOOL)val;
     else
-        g_showSonnet = FALSE;
+        g_showScoped = FALSE;
+}
 
-    g_barCount = g_showSonnet ? 3 : 2;
+/* placeholder rows so the popup has its final size before the first fetch lands */
+static void InitPlaceholderBars(void) {
+    g_allCount = 0;
+    Bar *b = AddBar();
+    if (b) { lstrcpyW(b->label, L"Session"); b->color = KindColor("session", 0); }
+    b = AddBar();
+    if (b) {
+        lstrcpyW(b->label, L"All models");
+        lstrcpyW(b->sublabel, L"(weekly)");
+        b->color = KindColor("weekly_all", 0);
+    }
+    RebuildVisibleBars();
 }
 
 #define POPUP_H_ERR      100
 
 static int PopupH(void) {
     if (g_statusMsg[0]) return POPUP_H_ERR;
-    return g_showSonnet ? POPUP_H_3 : POPUP_H_2;
+    int n = g_barCount > 0 ? g_barCount : 2;
+    return POPUP_TOP + n * POPUP_ROW_H + POPUP_BOT;
 }
 
 static void ApplyRoundedCorners(void) {
@@ -620,11 +988,11 @@ static void SaveSettings(void) {
         RegSetValueEx(hKey, L"ShowOnHover", 0, REG_DWORD, (BYTE*)&val, sizeof(val));
         val = g_roundedCorners ? 1 : 0;
         RegSetValueEx(hKey, L"RoundedCorners", 0, REG_DWORD, (BYTE*)&val, sizeof(val));
-        val = g_showSonnet ? 1 : 0;
+        val = g_showScoped ? 1 : 0;
         RegSetValueEx(hKey, L"ShowSonnet", 0, REG_DWORD, (BYTE*)&val, sizeof(val));
         RegCloseKey(hKey);
     }
-    g_barCount = g_showSonnet ? 3 : 2;
+    RebuildVisibleBars();
     UpdateTrayTip();
     ApplyRoundedCorners();
     /* resize popup */
@@ -663,7 +1031,7 @@ static void PaintBars(HWND hWnd, HDC hdc) {
 
     int margin   = 12;
     int captionH = 24;
-    int labelW   = 84;
+    int labelW   = 92;
     int pctW     = 56;
     int gap      = 4;
     int barH     = 26;
@@ -744,20 +1112,22 @@ static void PaintBars(HWND hWnd, HDC hdc) {
     }
 
     for (int i = 0; i < g_barCount; i++) {
+        const Bar *b = &g_bars[i];
         int y = topY + i * rowH;
 
-        /* label on the left */
-        int lblYOff = (i == 1 || i == 2) ? -6 : 0;
+        /* label on the left, nudged up when a subtitle sits beneath it */
+        int lblYOff = b->sublabel[0] ? -6 : 0;
         RECT lblRc = { margin, y + lblYOff, margin + labelW - 10, y + barH + lblYOff };
-        SetTextColor(hdc, g_colors[i]);
-        DrawText(hdc, g_labels[i], -1, &lblRc, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+        SetTextColor(hdc, b->color);
+        DrawText(hdc, b->label, -1, &lblRc,
+                 DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
 
-        /* subtitle "(weekly)" under All models and Sonnet labels */
-        if (i == 1 || i == 2) {
+        if (b->sublabel[0]) {
             SelectObject(hdc, hFontSmall);
             RECT subRc = { margin, y + barH - 12, margin + labelW - 10, y + barH + detailH - 12 };
             SetTextColor(hdc, RGB(190, 190, 190));
-            DrawText(hdc, L"(weekly)", -1, &subRc, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+            DrawText(hdc, b->sublabel, -1, &subRc,
+                     DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
             SelectObject(hdc, hFontLabel);
         }
 
@@ -769,27 +1139,54 @@ static void PaintBars(HWND hWnd, HDC hdc) {
 
         /* filled portion */
         int barArea = barRight - barLeft;
-        int fillW = (int)((barArea * g_values[i]) / 100.0);
+        int fillW = (int)((barArea * b->pct) / 100.0);
         RECT bar = { barLeft, y, barLeft + fillW, y + barH };
-        HBRUSH hBar = CreateSolidBrush(g_colors[i]);
+        HBRUSH hBar = CreateSolidBrush(b->color);
         FillRect(hdc, &bar, hBar);
         DeleteObject(hBar);
 
-        /* percentage on the right */
+        /* percentage on the right, tinted by severity */
         wchar_t pct[8];
-        wsprintfW(pct, L"%d%%", g_values[i]);
+        wsprintfW(pct, L"%d%%", b->pct);
         SelectObject(hdc, hFontPct);
         RECT pctRc = { barRight + 2, y, cw - margin - 2, y + barH };
-        SetTextColor(hdc, RGB(220, 220, 220));
+        SetTextColor(hdc, b->pctColor);
         DrawText(hdc, pct, -1, &pctRc, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
         SelectObject(hdc, hFontLabel);
 
-        /* detail text below bar */
-        if (g_details[i][0]) {
+        /* detail row under the bar: reset time left, money right. Both share one
+           line, so the money is measured first and the reset text gets what's
+           left — otherwise the two overlap into unreadable pixels. */
+        if (b->detail[0] || b->extra[0]) {
             SelectObject(hdc, hFontSmall);
-            RECT detRc = { barLeft, y + barH, barRight, y + barH + detailH };
-            SetTextColor(hdc, RGB(190, 190, 190));
-            DrawText(hdc, g_details[i], -1, &detRc, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+            int detRight = barRight;
+
+            if (b->extra[0]) {
+                RECT m = { 0, 0, 0, 0 };
+                DrawText(hdc, b->extra, -1, &m, DT_SINGLELINE | DT_CALCRECT);
+                RECT exRc = { barLeft, y + barH, barRight, y + barH + detailH };
+                SetTextColor(hdc, RGB(150, 150, 150));
+                DrawText(hdc, b->extra, -1, &exRc, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+                detRight = barRight - (m.right - m.left) - 8;
+            }
+
+            if (b->detail[0] && detRight > barLeft + 16) {
+                wchar_t detail[64];
+                lstrcpynW(detail, b->detail, 64);
+
+                /* drop the "(3d, 11h)" qualifier before letting it be ellipsised */
+                RECT m = { 0, 0, 0, 0 };
+                DrawText(hdc, detail, -1, &m, DT_SINGLELINE | DT_CALCRECT);
+                if (m.right - m.left > detRight - barLeft) {
+                    wchar_t *paren = wcsstr(detail, L" (");
+                    if (paren) *paren = L'\0';
+                }
+
+                RECT detRc = { barLeft, y + barH, detRight, y + barH + detailH };
+                SetTextColor(hdc, RGB(190, 190, 190));
+                DrawText(hdc, detail, -1, &detRc,
+                         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            }
             SelectObject(hdc, hFontLabel);
         }
     }
@@ -876,6 +1273,8 @@ static LRESULT CALLBACK PopupProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPa
     case WM_FETCHDONE: {
         g_fetching = FALSE;
         KillTimer(hWnd, IDT_SPINNER);
+        /* the fetch thread has finished writing g_allBars by the time this arrives */
+        RebuildVisibleBars();
         /* reposition if height changed (e.g. error → normal after token renewal) */
         RECT wr;
         GetWindowRect(hWnd, &wr);
@@ -934,8 +1333,8 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                        ID_HOVER, L"Show on hover");
             AppendMenu(hMenu, MF_STRING | (g_roundedCorners ? MF_CHECKED : 0),
                        ID_ROUNDED, L"Rounded corners");
-            AppendMenu(hMenu, MF_STRING | (g_showSonnet ? MF_CHECKED : 0),
-                       ID_SONNET, L"Show Sonnet bar");
+            AppendMenu(hMenu, MF_STRING | (g_showScoped ? MF_CHECKED : 0),
+                       ID_SCOPED, L"Show per-model limits");
             AppendMenu(hMenu, MF_SEPARATOR, 0, NULL);
             AppendMenu(hMenu, MF_STRING, ID_EXIT, L"Exit");
             SetForegroundWindow(hWnd);
@@ -951,8 +1350,8 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         } else if (LOWORD(wParam) == ID_ROUNDED) {
             g_roundedCorners = !g_roundedCorners;
             SaveSettings();
-        } else if (LOWORD(wParam) == ID_SONNET) {
-            g_showSonnet = !g_showSonnet;
+        } else if (LOWORD(wParam) == ID_SCOPED) {
+            g_showScoped = !g_showScoped;
             SaveSettings();
         } else if (LOWORD(wParam) == ID_EXIT) {
             PostQuitMessage(0);
@@ -976,6 +1375,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR lpCmd, int nSho
 
     EnableDarkMode();
     LoadSettings();
+    InitPlaceholderBars();
 
     /* register hidden owner window class */
     WNDCLASS wc = {0};
