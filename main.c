@@ -228,6 +228,22 @@ static BOOL GetDefaultWSLDistro(wchar_t *distro, int distroChars) {
     return ok;
 }
 
+/* ---- a readable file isn't enough ----
+   Claude Code also stores MCP plugin OAuth tokens in .credentials.json, so a
+   file can exist and parse cleanly yet hold no claudeAiOauth at all. Each
+   candidate is checked for the real token before it's accepted, otherwise a
+   Windows install that only ever did an MCP login shadows the WSL file. */
+static BOOL HasClaudeToken(const char *json) {
+    if (!json || !*json) return FALSE;
+    JSON_Value *root = json_parse_string(json);
+    if (!root) return FALSE;
+    const char *tok = json_object_dotget_string(
+        json_object(root), "claudeAiOauth.accessToken");
+    BOOL ok = tok && *tok;
+    json_value_free(root);
+    return ok;
+}
+
 /* ---- find and read credentials file ---- */
 static char *FindAndReadCredentials(void) {
     wchar_t path[MAX_PATH];
@@ -244,10 +260,15 @@ static char *FindAndReadCredentials(void) {
         DbgLog("Trying native path: %s", pathA);
         content = ReadFileToStringA(path);
         if (content) {
-            DbgLog("Found credentials (native), %d bytes", (int)strlen(content));
-            return content;
+            if (HasClaudeToken(content)) {
+                DbgLog("Found credentials (native), %d bytes", (int)strlen(content));
+                return content;
+            }
+            DbgLog("Native file has no claudeAiOauth token (MCP-only?) - trying WSL");
+            free(content);
+        } else {
+            DbgLog("Native path not found");
         }
-        DbgLog("Native path not found");
     } else {
         DbgLog("USERPROFILE not set or too long (len=%lu)", len);
     }
@@ -277,10 +298,15 @@ static char *FindAndReadCredentials(void) {
         DbgLog("Trying WSL UNC path: %s", pathA);
         content = ReadFileToStringA(path);
         if (content) {
-            DbgLog("Found credentials (WSL UNC), %d bytes", (int)strlen(content));
-            return content;
+            if (HasClaudeToken(content)) {
+                DbgLog("Found credentials (WSL UNC), %d bytes", (int)strlen(content));
+                return content;
+            }
+            DbgLog("WSL UNC file has no claudeAiOauth token - trying wsl cat");
+            free(content);
+        } else {
+            DbgLog("WSL UNC path not found");
         }
-        DbgLog("WSL UNC path not found");
     }
 
     /* last resort: ask wsl to cat the file directly */
@@ -290,8 +316,12 @@ static char *FindAndReadCredentials(void) {
             L"wsl.exe -e sh -c \"cat $HOME/.claude/.credentials.json\"",
             catBuf, sizeof(catBuf))) {
         DbgLog("Got credentials via wsl cat, %d bytes", (int)strlen(catBuf));
-        content = _strdup(catBuf);
-        if (content) return content;
+        if (HasClaudeToken(catBuf)) {
+            content = _strdup(catBuf);
+            if (content) return content;
+        } else {
+            DbgLog("wsl cat output has no claudeAiOauth token");
+        }
     }
 
     DbgLog("No credentials found anywhere");
